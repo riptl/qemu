@@ -67,6 +67,7 @@
 #include "system/replay.h"
 
 #include "system/ram_addr.h"
+#include "system/ram-quad-tags.h"
 
 #include "qemu/pmem.h"
 
@@ -2306,6 +2307,7 @@ static void reclaim_ramblock(RAMBlock *block)
         ram_block_coordinated_discard_require(false);
     }
 
+    ram_quad_tags_free(block->quad_tags);
     g_free(block);
 }
 
@@ -2831,6 +2833,9 @@ static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
 
     /* We know we're only called for RAM MemoryRegions */
     assert(ramaddr != RAM_ADDR_INVALID);
+    if (unlikely(mr->ram_block->quad_tags)) {
+        ram_quad_tags_written(mr->ram_block->quad_tags, addr, length);
+    }
     addr += ramaddr;
 
     /* No early return if dirty_log_mask is or becomes 0, because

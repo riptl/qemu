@@ -143,6 +143,13 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
     QEMU_BUILD_BUG_ON(MSR_FP != HFLAGS_FP);
     msr_mask = ((1 << MSR_LE) | (1 << MSR_PR) |
                 (1 << MSR_DR) | (1 << MSR_FP));
+    if (env_archcpu(env)->tags_active) {
+        hflags |= 1u << HFLAGS_AS_MODEL;
+    }
+    /* PowerPC-AS Tags Active (research) */
+    if (msr & (1ull << MSR_TAG)) {
+        hflags |= 1 << HFLAGS_TAG;
+    }
 
     if (ppc_flags & POWERPC_FLAG_DE) {
         target_ulong dbcr0 = env->spr[SPR_BOOKE_DBCR0];
@@ -296,6 +303,16 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv)
     excp = 0;
     value &= env->msr_mask;
 #if !defined(CONFIG_USER_ONLY)
+#ifdef TARGET_PPC64
+    if (env_archcpu(env)->tags_active) {
+        if (value & (1ull << MSR_TAG)) {
+            value |= 1ull << MSR_SF;
+        }
+        if ((value ^ env->msr) & (1ull << MSR_TAG)) {
+            tlb_flush(cs);
+        }
+    }
+#endif
     /* Neither mtmsr nor guest state can alter HV */
     if (!alter_hv || !(env->msr & MSR_HVB)) {
         value &= ~MSR_HVB;

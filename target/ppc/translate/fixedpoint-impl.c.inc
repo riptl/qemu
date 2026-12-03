@@ -73,8 +73,15 @@ static bool do_ldst_quad(DisasContext *ctx, arg_D *a, bool store, bool prefixed)
     TCGv ea;
     TCGv_i64 lo, hi;
     TCGv_i128 t16;
+    TCGv quad_meta = NULL;
 
     REQUIRE_INSNS_FLAGS(ctx, 64BX);
+
+    if (ctx->media_numeric && ctx->ta && !ctx->as_tags &&
+        (prefixed || ctx->le_mode || NARROW_MODE(ctx))) {
+        gen_invalid(ctx);
+        return true;
+    }
 
     if (!prefixed && !(ctx->insns_flags2 & PPC2_LSQ_ISA207)) {
         /* lq and stq were privileged prior to V. 2.07 */
@@ -94,6 +101,16 @@ static bool do_ldst_quad(DisasContext *ctx, arg_D *a, bool store, bool prefixed)
     gen_set_access_type(ctx, ACCESS_INT);
     ea = do_ea_calc(ctx, a->ra, tcg_constant_tl(a->si));
 
+    if (ctx->media_numeric && ctx->ta && !ctx->as_tags) {
+#ifndef CONFIG_USER_ONLY
+        uint32_t op = store ? 1u : (((uint32_t)ctx->opcode & 15u) << 1);
+        quad_meta = tcg_temp_new();
+        gen_helper_powervm_check_numeric_quad(quad_meta, tcg_env, ea, tcg_constant_i32(op));
+#else
+        gen_invalid(ctx);
+        return true;
+#endif
+    }
     if (ctx->le_mode && prefixed) {
         lo = cpu_gpr[a->rt];
         hi = cpu_gpr[a->rt + 1];
@@ -106,9 +123,17 @@ static bool do_ldst_quad(DisasContext *ctx, arg_D *a, bool store, bool prefixed)
     if (store) {
         tcg_gen_concat_i64_i128(t16, lo, hi);
         tcg_gen_qemu_st_i128(t16, ea, ctx->mem_idx, DEF_MEMOP(MO_128));
+#ifndef CONFIG_USER_ONLY
+        if (quad_meta) {
+            gen_helper_powervm_commit_quad_tag(tcg_env, quad_meta, ea);
+        }
+#endif
     } else {
         tcg_gen_qemu_ld_i128(t16, ea, ctx->mem_idx, DEF_MEMOP(MO_128));
         tcg_gen_extr_i128_i64(lo, hi, t16);
+        if (quad_meta) {
+            tcg_gen_deposit_tl(cpu_xer, cpu_xer, quad_meta, 20, 3);
+        }
     }
 #else
     qemu_build_not_reached();
@@ -233,15 +258,15 @@ static bool do_cmp_X(DisasContext *ctx, arg_X_bfl *a, bool s)
                         s ? "" : "L", ctx->cia);
             }
         }
-        gen_op_cmp32(cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
+        gen_op_cmp32(ctx, cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
         return true;
     }
 
     /* For 64-bit implementations, deal with bit L accordingly. */
     if (a->l) {
-        gen_op_cmp(cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
+        gen_op_cmp(ctx, cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
     } else {
-        gen_op_cmp32(cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
+        gen_op_cmp32(ctx, cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
     }
     return true;
 }
@@ -271,15 +296,15 @@ static bool do_cmp_D(DisasContext *ctx, arg_D_bf *a, bool s)
                         s ? "I" : "LI", ctx->cia);
             }
         }
-        gen_op_cmp32(cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
+        gen_op_cmp32(ctx, cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
         return true;
     }
 
     /* For 64-bit implementations, deal with bit L accordingly. */
     if (a->l) {
-        gen_op_cmp(cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
+        gen_op_cmp(ctx, cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
     } else {
-        gen_op_cmp32(cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
+        gen_op_cmp32(ctx, cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
     }
     return true;
 }

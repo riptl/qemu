@@ -28,6 +28,17 @@
 #include "accel/tcg/probe.h"
 #include "internal.h"
 #include "qemu/atomic128.h"
+#ifndef CONFIG_USER_ONLY
+#include "system/address-spaces.h"
+#include "hw/boards.h"
+#include "exec/cputlb.h"
+#include "system/ram_addr.h"
+#include "system/ram-quad-tags.h"
+#include "qemu/error-report.h"
+#ifdef TARGET_PPC64
+#include "mmu-hash64.h"
+#endif
+#endif
 
 /* #define DEBUG_OP */
 
@@ -271,6 +282,92 @@ void helper_stsw(CPUPPCState *env, target_ulong addr, uint32_t nb,
         }
     }
 }
+
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+target_ulong helper_powervm_check_numeric_quad(CPUPPCState *env, target_ulong ea,
+                                               uint32_t op)
+{
+    CPUTLBEntryFull *full;
+    void *host;
+    uintptr_t ret = GETPC();
+    RamQuadTags *tags = current_machine->ram->ram_block->quad_tags;
+    bool store = op & 1;
+    uint32_t pt = (op >> 1) & 15;
+    bool setting = store && (env->xer & (1u << 20));
+
+    if (ea & 15) {
+        probe_access(env, ea, 1, store ? MMU_DATA_STORE : MMU_DATA_LOAD,
+                     ppc_env_mmu_index(env, false), ret);
+        env->spr[SPR_DAR] = ea;
+        raise_exception_err_ra(env, POWERPC_EXCP_ALIGN, 0, ret);
+    }
+    if (setting && !tags) {
+        raise_exception_err_ra(env, POWERPC_EXCP_PROGRAM, POWERPC_EXCP_INVAL, ret);
+    }
+    probe_access_full(env, ea, 16, store ? MMU_DATA_STORE : MMU_DATA_LOAD,
+                      ppc_env_mmu_index(env, false), false, &host, &full, ret);
+    hwaddr pa = full->phys_addr | (ea & ~TARGET_PAGE_MASK);
+    MemoryRegionSection sec = memory_region_find(address_space_memory.root, pa, 16);
+    bool ok = sec.mr && sec.mr == current_machine->ram &&
+              sec.offset_within_address_space == pa && sec.offset_within_region == pa &&
+              int128_eq(sec.size, int128_make64(16)) && !(store && sec.readonly);
+    if (sec.mr) {
+        memory_region_unref(sec.mr);
+    }
+    if (!ok) {
+        raise_exception_err_ra(env, POWERPC_EXCP_PROGRAM, POWERPC_EXCP_INVAL, ret);
+    }
+    if (setting && ram_quad_tags_track(tags, pa)) {
+        /* Invalidate fast stores through all virtual aliases and MMU indexes. */
+        tlb_flush(env_cpu(env));
+    }
+    if (store) {
+        return pa;
+    }
+    if (!tags || !ram_quad_tags_get(tags, pa)) {
+        return 0;
+    }
+    uint8_t b0 = host ? *(const uint8_t *)host : cpu_ldub_data_ra(env, ea, ret);
+    target_ulong res = 1; /* XER[43] = TAG */
+    if (!(b0 & 0x20) && ((pt >> (3 - (b0 >> 6))) & 1)) {
+        res |= 4;         /* XER[41] = PTM */
+    }
+    if (b0 == (0xa0 | pt)) {
+        res |= 2;         /* XER[42] = PTX */
+    }
+    return res;
+}
+
+void helper_powervm_commit_quad_tag(CPUPPCState *env, target_ulong pa,
+                                    target_ulong ea)
+{
+    if (env->xer & (1u << 20)) {
+        RamQuadTags *tags = current_machine->ram->ram_block->quad_tags;
+        ram_quad_tags_set(tags, pa);
+        ppc_hash64_set_ts(env_archcpu(env), ea);
+    }
+}
+
+void helper_powervm_guard_quad_rmw(CPUPPCState *env, target_ulong ea, uint32_t size)
+{
+    /* Nonparallel TCG cmpxchg lowers a failed compare to a same-value
+     * store, which would clear quad tags on tagged RAM. */
+    RamQuadTags *t = current_machine->ram->ram_block->quad_tags;
+    if (ram_quad_tags_any(t)) {
+        CPUTLBEntryFull *full;
+        void *host;
+        probe_access_full(env, ea, size, MMU_DATA_STORE,
+                          ppc_env_mmu_index(env, false), false,
+                          &host, &full, GETPC());
+        hwaddr pa = full->phys_addr | (ea & ~TARGET_PAGE_MASK);
+        if (pa < current_machine->ram_size && ram_quad_tags_tracked(t, pa) &&
+            ((ea & (size - 1)) || ram_quad_tags_get(t, pa & ~UINT64_C(15)))) {
+            error_report("powervm quad-tag RAM: unsupported conditional store at real=%" PRIx64, pa);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+#endif
 
 static void dcbz_common(CPUPPCState *env, target_ulong addr,
                         int mmu_idx, int dcbz_size, uintptr_t retaddr)

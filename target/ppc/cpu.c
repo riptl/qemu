@@ -49,8 +49,10 @@ void cpu_write_xer(CPUPPCState *env, target_ulong xer)
     env->ov32 = (xer >> XER_OV32) & 1;
     env->ca32 = (xer >> XER_CA32) & 1;
     env->xer = xer & ~((1ul << XER_SO) |
-                       (1ul << XER_OV) | (1ul << XER_CA) |
-                       (1ul << XER_OV32) | (1ul << XER_CA32));
+                       (1ul << XER_OV) | (1ul << XER_CA));
+    if (!env_archcpu(env)->tags_active || is_isa300(env)) {
+        env->xer &= ~((1ul << XER_OV32) | (1ul << XER_CA32));
+    }
 }
 
 void ppc_store_vscr(CPUPPCState *env, uint32_t vscr)

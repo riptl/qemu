@@ -284,6 +284,9 @@ void glue(address_space_stl_notdirty, SUFFIX)(ARG1_DECL,
     } else {
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
         stl_p(ptr, val);
+        if (unlikely(mr->ram_block->quad_tags)) {
+            ram_quad_tags_written(mr->ram_block->quad_tags, addr1, 4);
+        }
 
         dirty_log_mask = memory_region_get_dirty_log_mask(mr);
         dirty_log_mask &= ~(1 << DIRTY_MEMORY_CODE);

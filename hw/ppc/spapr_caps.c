@@ -1027,6 +1027,11 @@ void spapr_caps_init(SpaprMachineState *spapr)
 
     /* Compute the actual set of caps we should run with */
     default_caps = default_caps_with_cpu(spapr, MACHINE(spapr)->cpu_type);
+    if (spapr->powervm_load_source) {
+        /* POWER8 LP5 uses 16 MiB VRMA base pages. Apply before the CPU
+         * page-size table is filtered; explicit smaller limits are errors. */
+        default_caps.caps[SPAPR_CAP_HPT_MAXPAGESIZE] = 24;
+    }
 
     for (i = 0; i < SPAPR_CAP_NUM; i++) {
         /* Store the defaults */

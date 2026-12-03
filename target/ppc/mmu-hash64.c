@@ -27,6 +27,7 @@
 #include "system/memory.h"
 #include "kvm_ppc.h"
 #include "mmu-hash64.h"
+#include "powervm-media-hpt.h"
 #include "exec/log.h"
 #include "hw/hw.h"
 #include "internal.h"
@@ -64,6 +65,10 @@ static ppc_slb_t *slb_lookup(PowerPCCPU *cpu, target_ulong eaddr)
     for (n = 0; n < cpu->hash64_opts->slb_size; n++) {
         ppc_slb_t *slb = &env->slb[n];
 
+        if (cpu->tags_active &&
+            !!(slb->vsid & 0x40) != !!(env->msr & (1ull << MSR_TAG))) {
+            continue;
+        }
         LOG_SLB("%s: slot %d %016" PRIx64 " %016"
                     PRIx64 "\n", __func__, n, slb->esid, slb->vsid);
         /*
@@ -342,7 +347,13 @@ void helper_SLBMTE(CPUPPCState *env, target_ulong rb, target_ulong rs)
 {
     PowerPCCPU *cpu = env_archcpu(env);
 
-    if (ppc_store_slb(cpu, rb & 0xfff, rb & ~0xfffULL, rs) < 0) {
+    target_ulong esid = rb & ~0xfffULL;
+
+    /* Power ISA SLB Move To Entry: hardware ignores RB[37:51]. */
+    if (cpu->powervm_media_segments && (env->msr & BIT_ULL(MSR_TAG))) {
+        esid &= SLB_ESID_ESID | SLB_ESID_V;
+    }
+    if (ppc_store_slb(cpu, rb & 0xfff, esid, rs) < 0) {
         raise_exception_err_ra(env, POWERPC_EXCP_PROGRAM,
                                POWERPC_EXCP_INVAL, GETPC());
     }
@@ -891,6 +902,22 @@ static void ppc_hash64_set_c(PowerPCCPU *cpu, hwaddr ptex, uint64_t pte1)
     stb_phys(CPU(cpu)->as, base + offset, (pte1 & 0xff) | 0x80);
 }
 
+static void ppc_hash64_set_ts_hpte(PowerPCCPU *cpu, hwaddr ptex, uint64_t pte1)
+{
+    hwaddr base, offset = ptex * HASH_PTE_SIZE_64 + HPTE64_DW1_TS;
+
+    if (cpu->vhyp) {
+        if (cpu->vhyp_class->hpte_set_ts) {
+            cpu->vhyp_class->hpte_set_ts(cpu->vhyp, ptex, pte1);
+        }
+        return;
+    }
+    base = ppc_hash64_hpt_base(cpu);
+
+    /* The HW performs a non-atomic byte update */
+    stb_phys(CPU(cpu)->as, base + offset, ((pte1 >> 56) & 0xff) | 0x40);
+}
+
 static target_ulong rmls_limit(PowerPCCPU *cpu)
 {
     CPUPPCState *env = &cpu->env;
@@ -994,6 +1021,7 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     int need_prot;
     hwaddr raddr;
     bool vrma = false;
+    const PowerVMMediaPage *media_page = NULL;
 
     /*
      * Note on LPCR usage: 970 uses HID4, but our special variant of
@@ -1011,12 +1039,14 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
          */
         raddr = eaddr & 0x0FFFFFFFFFFFFFFFULL;
 
-        if (cpu->vhyp) {
+        bool media_vrma = cpu->powervm_media_segments && !mmuidx_hv(mmu_idx) &&
+                          ppc_hash64_use_vrma(env);
+        if (cpu->vhyp && !media_vrma) {
             /*
-             * In virtual hypervisor mode, there's nothing to do:
+             * In ordinary virtual hypervisor mode, there's nothing to do:
              *   EA == GPA == qemu guest address
              */
-        } else if (mmuidx_hv(mmu_idx) || !env->has_hv_mode) {
+        } else if (!media_vrma && (mmuidx_hv(mmu_idx) || !env->has_hv_mode)) {
             /* In HV mode, add HRMOR if top EA bit is clear */
             if (!(eaddr >> 63)) {
                 raddr |= env->spr[SPR_HRMOR];
@@ -1069,8 +1099,37 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
         return true;
     }
 
-    /* 2. Translation is on, so look up the SLB */
-    slb = slb_lookup(cpu, eaddr);
+    /* 2. Translation is on, so look up the SLB.
+     * In PowerPC AS tags-active mode, high EAs (top 16 bits nonzero) supply
+     * their own VSID directly, bypassing SLB lookup while still requiring
+     * a normal hash table walk and permission check. */
+    ppc_slb_t as_slb;
+    if ((cpu->tags_active || cpu->powervm_media_segments) &&
+        (env->msr & (1ull << MSR_TAG)) && (eaddr >> 48)) {
+        as_slb = (ppc_slb_t) {
+            .esid = (eaddr & SEGMENT_MASK_256M) | SLB_ESID_V,
+            .vsid = (eaddr >> 28) << SLB_VSID_SHIFT,
+            .sps = &cpu->hash64_opts->sps[0],
+        };
+        slb = &as_slb;
+    } else {
+        slb = slb_lookup(cpu, eaddr);
+        /* PowerVM media IPL boots with a populated HPT and empty SLB.
+         * Supply the identity ESID-as-VSID segment on supervisor SLB miss
+         * for pages owned by the media HPT; the standard HPT walk still
+         * supplies RPN and checks permissions. */
+        if (!slb && cpu->powervm_media_segments && !FIELD_EX64(env->msr, MSR, PR) &&
+            !mmuidx_pr(mmu_idx) && (env->msr & (1ull << MSR_TAG)) &&
+            powervm_media_page_domain(cpu, (media_page = powervm_media_page(cpu, eaddr))) &&
+            (!media_page->data_pp || access_type != MMU_INST_FETCH)) {
+            as_slb = (ppc_slb_t) {
+                .esid = (eaddr & SEGMENT_MASK_256M) | SLB_ESID_V,
+                .vsid = (eaddr >> 28) << SLB_VSID_SHIFT,
+                .sps = &cpu->hash64_opts->sps[0],
+            };
+            slb = &as_slb;
+        }
+    }
     if (!slb) {
         /* No entry found, check if in-memory segment tables are in use */
         if (ppc64_use_proc_tbl(cpu)) {
@@ -1089,6 +1148,21 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
             break;
         case MMU_DATA_LOAD:
         case MMU_DATA_STORE:
+            if (cpu->powervm_media_segments && (env->msr & (1ull << MSR_TAG)) &&
+                !FIELD_EX64(env->msr, MSR, PR) && !mmuidx_pr(mmu_idx) &&
+                (eaddr >> 48)) {
+                ppc_slb_t candidate = { .vsid = (eaddr >> 28) << SLB_VSID_SHIFT,
+                                        .sps = &cpu->hash64_opts->sps[0] };
+                ppc_hash_pte64_t words = {0};
+                unsigned shift = 0;
+                hwaddr lane = ppc_hash64_htab_lookup(cpu, &candidate, eaddr, &words, &shift);
+                if (lane == (hwaddr)-1) {
+                    ppc_hash64_set_dsi(cs, mmu_idx, candidate.vsid, eaddr,
+                                       DSISR_NOPTE | (access_type == MMU_DATA_STORE ?
+                                                      DSISR_ISSTORE : 0));
+                    return false;
+                }
+            }
             cs->exception_index = POWERPC_EXCP_DSEG;
             env->error_code = 0;
             env->spr[SPR_DAR] = eaddr;
@@ -1137,7 +1211,38 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     /* 5. Check access permissions */
 
     exec_prot = ppc_hash64_pte_noexec_guard(cpu, pte);
-    pp_prot = ppc_hash64_pte_prot(mmu_idx, slb, pte);
+    if ((cpu->tags_active || cpu->powervm_media_segments) &&
+        (env->msr & BIT_ULL(MSR_TAG))) {
+        /* PowerPC AS (MSR[TA]=1) page protection grid measured on POWER9
+         * hardware in POWER8 compat mode across PP=0..7 for both PR=0 and
+         * PR=1 (bypass and SLB):
+         *   PR=0: 0,1,2,4,5=RWX  3,6=RX  7=RW (no-exec)
+         *   PR=1: 0,1,2=RWX      3,5=RX  4,6=none  7=RW (no-exec) */
+        unsigned pp = (pte.pte1 & HPTE64_R_PP) | ((pte.pte1 & HPTE64_R_PP0) >> 61);
+        static const int ta_sup_prot[8] = {
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 000 */
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 001 */
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 010 */
+            PAGE_READ | PAGE_EXEC,              /* 011 */
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 100 */
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 101 */
+            PAGE_READ | PAGE_EXEC,              /* 110 */
+            PAGE_READ | PAGE_WRITE,             /* 111 */
+        };
+        static const int ta_pr_prot[8] = {
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 000 */
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 001 */
+            PAGE_READ | PAGE_WRITE | PAGE_EXEC, /* 010 */
+            PAGE_READ | PAGE_EXEC,              /* 011 */
+            0,                                  /* 100 */
+            PAGE_READ | PAGE_EXEC,              /* 101 */
+            0,                                  /* 110 */
+            PAGE_READ | PAGE_WRITE,             /* 111 */
+        };
+        pp_prot = mmuidx_pr(mmu_idx) ? ta_pr_prot[pp] : ta_sup_prot[pp];
+    } else {
+        pp_prot = ppc_hash64_pte_prot(mmu_idx, slb, pte);
+    }
     if (vrma) {
         /* VRMA does not check keys */
         amr_prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
@@ -1149,6 +1254,12 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     need_prot = check_prot_access_type(PAGE_RWX, access_type);
     if (need_prot & ~prot) {
         /* Access right violation */
+        if (cpu->powervm_media_segments) {
+            qemu_log_mask(LOG_POWERVM, "POWERVM hpt-protection ea=%" PRIx64
+                          " access=%d pp=%x exec=%x amr=%x owner=%d data-pp=%u r=%" PRIx64 "\n",
+                          eaddr, access_type, pp_prot, exec_prot, amr_prot,
+                          !!media_page, media_page ? media_page->data_pp : 0, pte.pte1);
+        }
         qemu_log_mask(CPU_LOG_MMU, "PTE access rejected\n");
         if (!guest_visible) {
             return false;
@@ -1205,6 +1316,47 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     *protp = prot;
     *psizep = apshift;
     return true;
+}
+
+void ppc_hash64_set_ts(PowerPCCPU *cpu, vaddr eaddr)
+{
+    CPUPPCState *env = &cpu->env;
+    ppc_slb_t *slb, as_slb;
+    ppc_hash_pte64_t pte;
+    unsigned apshift;
+    hwaddr ptex;
+
+    if (!FIELD_EX64(env->msr, MSR, DR)) {
+        return;
+    }
+    if ((cpu->tags_active || cpu->powervm_media_segments) &&
+        (env->msr & (1ull << MSR_TAG)) && (eaddr >> 48)) {
+        as_slb = (ppc_slb_t) {
+            .esid = (eaddr & SEGMENT_MASK_256M) | SLB_ESID_V,
+            .vsid = (eaddr >> 28) << SLB_VSID_SHIFT,
+            .sps = &cpu->hash64_opts->sps[0],
+        };
+        slb = &as_slb;
+    } else {
+        slb = slb_lookup(cpu, eaddr);
+        if (!slb && cpu->powervm_media_segments && !FIELD_EX64(env->msr, MSR, PR) &&
+            (env->msr & (1ull << MSR_TAG)) &&
+            powervm_media_page_domain(cpu, powervm_media_page(cpu, eaddr))) {
+            as_slb = (ppc_slb_t) {
+                .esid = (eaddr & SEGMENT_MASK_256M) | SLB_ESID_V,
+                .vsid = (eaddr >> 28) << SLB_VSID_SHIFT,
+                .sps = &cpu->hash64_opts->sps[0],
+            };
+            slb = &as_slb;
+        }
+    }
+    if (!slb) {
+        return;
+    }
+    ptex = ppc_hash64_htab_lookup(cpu, slb, eaddr, &pte, &apshift);
+    if (ptex != (hwaddr)-1 && !(pte.pte1 & HPTE64_R_TS)) {
+        ppc_hash64_set_ts_hpte(cpu, ptex, pte.pte1);
+    }
 }
 
 void ppc_hash64_tlb_flush_hpte(PowerPCCPU *cpu, target_ulong ptex,

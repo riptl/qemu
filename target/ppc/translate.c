@@ -172,6 +172,9 @@ struct DisasContext {
     uint32_t opcode;
     /* Routine used to access memory */
     bool pr, hv, dr, le_mode;
+    bool ta;                      /* PowerPC AS Tags Active */
+    bool as_tags;                 /* x-tags-active model */
+    bool media_numeric;           /* PowerVM media machine */
     bool lazy_tlb_flush;
     bool need_access_type;
     int mem_idx;
@@ -583,10 +586,15 @@ void spr_write_xer(DisasContext *ctx, int sprn, int gprn)
 {
     TCGv src = cpu_gpr[gprn];
     /* Write all flags, while reading back check for isa300 */
-    tcg_gen_andi_tl(cpu_xer, src,
-                    ~((1u << XER_SO) |
-                      (1u << XER_OV) | (1u << XER_OV32) |
-                      (1u << XER_CA) | (1u << XER_CA32)));
+    target_ulong mask = ~((1u << XER_SO) | (1u << XER_OV) |
+                          (1u << XER_OV32) | (1u << XER_CA) | (1u << XER_CA32));
+    if (ctx->as_tags || ctx->media_numeric) {
+        mask = ~(((target_ulong)1 << XER_SO) | (1u << XER_OV) | (1u << XER_CA));
+        if (is_isa300(ctx)) {
+            mask &= ~((target_ulong)((1u << XER_OV32) | (1u << XER_CA32)));
+        }
+    }
+    tcg_gen_andi_tl(cpu_xer, src, mask);
     tcg_gen_extract_tl(cpu_ov32, src, XER_OV32, 1);
     tcg_gen_extract_tl(cpu_ca32, src, XER_CA32, 1);
     tcg_gen_extract_tl(cpu_so, src, XER_SO, 1);
@@ -1614,7 +1622,7 @@ static opc_handler_t invalid_handler = {
 
 /***                           Integer comparison                          ***/
 
-static inline void gen_op_cmp(TCGv arg0, TCGv arg1, int s, int crf)
+static inline void gen_op_cmp(DisasContext *ctx, TCGv arg0, TCGv arg1, int s, int crf)
 {
     TCGv t0 = tcg_temp_new();
     TCGv_i32 t = tcg_temp_new_i32();
@@ -1625,18 +1633,28 @@ static inline void gen_op_cmp(TCGv arg0, TCGv arg1, int s, int crf)
     tcg_gen_movcond_tl((s ? TCG_COND_GT : TCG_COND_GTU),
                        t0, arg0, arg1, tcg_constant_tl(CRF_GT), t0);
 
+    /* PowerPC AS (MSR[TA]=1): ordered integer compares and Rc forms mirror
+     * LT/GT/EQ into XER[36:38] (IBM numbering) and clear XER[39] (UO). */
+    if (ctx->media_numeric && ctx->ta && !ctx->as_tags &&
+        !ctx->le_mode && !NARROW_MODE(ctx)) {
+        TCGv as_condition = tcg_temp_new();
+        tcg_gen_shri_tl(as_condition, t0, 1);
+        tcg_gen_deposit_tl(cpu_xer, cpu_xer, as_condition, 25, 3);
+        tcg_gen_andi_tl(cpu_xer, cpu_xer, ~(UINT64_C(1) << 24));
+    }
+
     tcg_gen_trunc_tl_i32(t, t0);
     tcg_gen_trunc_tl_i32(cpu_crf[crf], cpu_so);
     tcg_gen_or_i32(cpu_crf[crf], cpu_crf[crf], t);
 }
 
-static inline void gen_op_cmpi(TCGv arg0, target_ulong arg1, int s, int crf)
+static inline void gen_op_cmpi(DisasContext *ctx, TCGv arg0, target_ulong arg1, int s, int crf)
 {
     TCGv t0 = tcg_constant_tl(arg1);
-    gen_op_cmp(arg0, t0, s, crf);
+    gen_op_cmp(ctx, arg0, t0, s, crf);
 }
 
-static inline void gen_op_cmp32(TCGv arg0, TCGv arg1, int s, int crf)
+static inline void gen_op_cmp32(DisasContext *ctx, TCGv arg0, TCGv arg1, int s, int crf)
 {
     TCGv t0, t1;
     t0 = tcg_temp_new();
@@ -1648,21 +1666,21 @@ static inline void gen_op_cmp32(TCGv arg0, TCGv arg1, int s, int crf)
         tcg_gen_ext32u_tl(t0, arg0);
         tcg_gen_ext32u_tl(t1, arg1);
     }
-    gen_op_cmp(t0, t1, s, crf);
+    gen_op_cmp(ctx, t0, t1, s, crf);
 }
 
-static inline void gen_op_cmpi32(TCGv arg0, target_ulong arg1, int s, int crf)
+static inline void gen_op_cmpi32(DisasContext *ctx, TCGv arg0, target_ulong arg1, int s, int crf)
 {
     TCGv t0 = tcg_constant_tl(arg1);
-    gen_op_cmp32(arg0, t0, s, crf);
+    gen_op_cmp32(ctx, arg0, t0, s, crf);
 }
 
 static inline void gen_set_Rc0(DisasContext *ctx, TCGv reg)
 {
     if (NARROW_MODE(ctx)) {
-        gen_op_cmpi32(reg, 0, 1, 0);
+        gen_op_cmpi32(ctx, reg, 0, 1, 0);
     } else {
-        gen_op_cmpi(reg, 0, 1, 0);
+        gen_op_cmpi(ctx, reg, 0, 1, 0);
     }
 }
 
@@ -1989,8 +2007,12 @@ static void gen_pause(DisasContext *ctx)
     tcg_gen_st_i32(t0, tcg_env,
                    -offsetof(PowerPCCPU, env) + offsetof(CPUState, halted));
 
-    /* Stop translation, this gives other CPUs a chance to run */
-    gen_exception_nip(ctx, EXCP_HLT, ctx->base.pc_next);
+    if (tb_cflags(ctx->base.tb) & CF_SINGLE_STEP) {
+        gen_exception_nip(ctx, EXCP_DEBUG, ctx->base.pc_next);
+    } else {
+        /* Stop translation, this gives other CPUs a chance to run */
+        gen_exception_nip(ctx, EXCP_HLT, ctx->base.pc_next);
+    }
 }
 #endif /* defined(TARGET_PPC64) */
 
@@ -3204,6 +3226,11 @@ static void gen_conditional_store(DisasContext *ctx, MemOp memop)
     tcg_gen_brcond_tl(TCG_COND_NE, EA, cpu_reserve, lfail);
     tcg_gen_brcondi_tl(TCG_COND_NE, cpu_reserve_length, memop_size(memop), lfail);
 
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+    if (!ctx->as_tags && ctx->media_numeric) {
+        gen_helper_powervm_guard_quad_rmw(tcg_env, EA, tcg_constant_i32(memop_size(memop)));
+    }
+#endif
     tcg_gen_atomic_cmpxchg_tl(t0, cpu_reserve, cpu_reserve_val,
                               cpu_gpr[rs], ctx->mem_idx,
                               DEF_MEMOP(memop) | MO_ALIGN);
@@ -3213,6 +3240,11 @@ static void gen_conditional_store(DisasContext *ctx, MemOp memop)
 
     gen_set_label(lfail);
     tcg_gen_trunc_tl_i32(cpu_crf[0], cr0);
+    if (ctx->media_numeric && ctx->ta && !ctx->as_tags && !ctx->le_mode &&
+        !NARROW_MODE(ctx) && (memop == MO_UL || memop == MO_UQ)) {
+        tcg_gen_andi_tl(t0, cr0, CRF_EQ);
+        tcg_gen_deposit_tl(cpu_xer, cpu_xer, t0, 24, 4);
+    }
     tcg_gen_movi_tl(cpu_reserve, -1);
 }
 
@@ -3295,6 +3327,11 @@ static void gen_stqcx_(DisasContext *ctx)
     /* Note that the low part is always in RS+1, even in LE mode.  */
     tcg_gen_concat_i64_i128(val, cpu_gpr[rs + 1], cpu_gpr[rs]);
 
+#ifndef CONFIG_USER_ONLY
+    if (!ctx->as_tags && ctx->media_numeric) {
+        gen_helper_powervm_guard_quad_rmw(tcg_env, EA, tcg_constant_i32(16));
+    }
+#endif
     tcg_gen_atomic_cmpxchg_i128(val, cpu_reserve, cmp, val, ctx->mem_idx,
                                 DEF_MEMOP(MO_128 | MO_ALIGN));
 
@@ -6507,6 +6544,9 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->pr = (hflags >> HFLAGS_PR) & 1;
     ctx->mem_idx = (hflags >> HFLAGS_DMMU_IDX) & 7;
     ctx->dr = (hflags >> HFLAGS_DR) & 1;
+    ctx->ta = (hflags >> HFLAGS_TAG) & 1;
+    ctx->as_tags = (hflags >> HFLAGS_AS_MODEL) & 1;
+    ctx->media_numeric = POWERPC_CPU(cs)->powervm_media_segments;
     ctx->hv = (hflags >> HFLAGS_HV) & 1;
     ctx->insns_flags = env->insns_flags;
     ctx->insns_flags2 = env->insns_flags2;
@@ -6563,6 +6603,24 @@ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
     return opc1(insn) == 1;
 }
 
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+#include "translate/as-impl.c.inc"
+
+/* SP-relative top-of-frame LMD/STMD fast path: RT..31 at SP - 8*(32-RT). */
+static bool powervm_frame_encoding(uint32_t insn)
+{
+    unsigned opc = insn >> 26;
+    unsigned count = 32 - extract32(insn, 21, 5);
+    bool store = opc == 62;
+
+    if ((!store && opc != 58) || extract32(insn, 16, 5) != 1 ||
+        (insn & 3) != 3 || sextract32(insn, 2, 14) * 4 != -(int)count * 8) {
+        return false;
+    }
+    return store || count <= 30;
+}
+#endif
+
 static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -6579,8 +6637,77 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     ctx->cia = pc = ctx->base.pc_next;
     insn = translator_ldl_swap(env, dcbase, pc, need_byteswap(ctx));
     ctx->base.pc_next = pc += 4;
+    ctx->opcode = insn;
 
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+    if (ctx->media_numeric && ctx->ta && !ctx->le_mode && !NARROW_MODE(ctx) &&
+        ctx->excp_model == POWERPC_EXCP_POWER8 &&
+        !powervm_frame_encoding(insn) &&
+        (insn >> 26) != 56 &&
+        !((insn >> 26) == 62 && (insn & 3) == 2) &&
+        gen_as_insn(ctx, insn)) {
+        ok = true;
+    } else if (ctx->as_tags && !is_prefix_insn(ctx, insn)) {
+        ok = ctx->ta && gen_as_insn(ctx, insn);
+        if (!ok) {
+            gen_as_pre(ctx, insn);
+            ok = decode_insn32(ctx, insn) || decode_legacy(cpu, ctx, insn);
+            if (ok && ctx->base.is_jmp != DISAS_NORETURN) {
+                gen_as_post(ctx, insn);
+            }
+        }
+    } else if (ctx->media_numeric && ctx->ta && powervm_frame_encoding(insn)) {
+        if (ctx->le_mode || NARROW_MODE(ctx) ||
+            ctx->excp_model != POWERPC_EXCP_POWER8) {
+            gen_invalid(ctx);
+        } else {
+            TCGv ea = tcg_temp_new();
+            TCGv alignment = tcg_temp_new();
+            TCGLabel *aligned = gen_new_label();
+
+            tcg_gen_andi_tl(alignment, cpu_gpr[1], 7);
+            tcg_gen_brcondi_tl(TCG_COND_EQ, alignment, 0, aligned);
+            gen_update_nip(ctx, ctx->cia);
+            gen_helper_raise_exception_err(tcg_env,
+                tcg_constant_i32(POWERPC_EXCP_PROGRAM),
+                tcg_constant_i32(POWERPC_EXCP_INVAL));
+            gen_set_label(aligned);
+            gen_set_access_type(ctx, ACCESS_INT);
+            int first = extract32(insn, 21, 5);
+            tcg_gen_subi_tl(ea, cpu_gpr[1], 8 * (32 - first));
+            for (int i = first; i < 32; i++) {
+                if ((insn >> 26) == 62) {
+                    tcg_gen_qemu_st_tl(cpu_gpr[i], ea, ctx->mem_idx, MO_BEUQ | MO_ALIGN_8);
+                } else {
+                    tcg_gen_qemu_ld_tl(cpu_gpr[i], ea, ctx->mem_idx, MO_BEUQ | MO_ALIGN_8);
+                }
+                tcg_gen_addi_tl(ea, ea, 8);
+            }
+        }
+        ok = true;
+    } else
+#endif
     if (!is_prefix_insn(ctx, insn)) {
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+        if (ctx->media_numeric && ctx->ta && !ctx->le_mode &&
+            !NARROW_MODE(ctx) && ctx->excp_model == POWERPC_EXCP_POWER8) {
+            int as_op = insn >> 26;
+            int as_xo = (insn >> 1) & 0x3ff;
+            int as_ra = (insn >> 16) & 31;
+            int as_rb = (insn >> 11) & 31;
+            if (as_op == 12 || as_op == 13) {
+                gen_as_carry(cpu_gpr[as_ra], tcg_constant_tl((int16_t)insn), 4);
+            } else if (as_op == 8) {
+                gen_as_carry(cpu_gpr[as_ra], tcg_constant_tl((int16_t)insn), 5);
+            } else if (as_op == 31 && (as_xo == 10 || as_xo == 522)) {
+                gen_as_carry(cpu_gpr[as_ra], cpu_gpr[as_rb], 6);
+            } else if (as_op == 31 && (as_xo == 8 || as_xo == 520)) {
+                gen_as_carry(cpu_gpr[as_ra], cpu_gpr[as_rb], 7);
+            } else if (as_op == 31 && as_xo == 74) {
+                gen_as_carry(cpu_gpr[as_ra], cpu_gpr[as_rb], 2);
+            }
+        }
+#endif
         ctx->opcode = insn;
         ok = (decode_insn32(ctx, insn) ||
               decode_legacy(cpu, ctx, insn));

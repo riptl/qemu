@@ -58,6 +58,9 @@
 static const Property powerpc_cpu_properties[] = {
     DEFINE_PROP_BOOL("rtas-stopped-state", PowerPCCPU,
                       rtas_stopped_state, true),
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+    DEFINE_PROP_BOOL("x-tags-active", PowerPCCPU, tags_active, false),
+#endif
 };
 
 static inline void vscr_init(CPUPPCState *env, uint32_t val)
@@ -6935,6 +6938,13 @@ static void ppc_cpu_realize(DeviceState *dev, Error **errp)
         error_propagate(errp, local_err);
         return;
     }
+    if (cpu->tags_active) {
+        if (!tcg_enabled() || env->excp_model != POWERPC_EXCP_POWER8) {
+            error_setg(errp, "x-tags-active requires a TCG POWER8 CPU");
+            goto unrealize;
+        }
+        env->msr_mask |= (1ull << MSR_TAG) | (1ull << MSR_AS_US);
+    }
     if (cpu->vcpu_id == UNASSIGNED_CPU_INDEX) {
         cpu->vcpu_id = cs->cpu_index;
     }
@@ -6973,6 +6983,8 @@ static void ppc_cpu_unrealize(DeviceState *dev)
     PowerPCCPU *cpu = POWERPC_CPU(dev);
     PowerPCCPUClass *pcc = POWERPC_CPU_GET_CLASS(cpu);
 
+    g_clear_pointer(&cpu->powervm_media_pages, g_hash_table_destroy);
+    g_clear_pointer(&cpu->powervm_media_released, g_hash_table_destroy);
     pcc->parent_unrealize(dev);
 
     cpu_remove_sync(CPU(cpu));
@@ -7698,6 +7710,7 @@ void ppc_cpu_dump_state(CPUState *cs, FILE *f, int flags)
     case POWERPC_EXCP_POWER10:
         qemu_fprintf(f, "HSRR0 " TARGET_FMT_lx " HSRR1 " TARGET_FMT_lx "\n",
                      env->spr[SPR_HSRR0], env->spr[SPR_HSRR1]);
+        qemu_fprintf(f, "  PIR " TARGET_FMT_lx "\n", env->spr[SPR_PIR]);
         break;
 #endif
     case POWERPC_EXCP_BOOKE:

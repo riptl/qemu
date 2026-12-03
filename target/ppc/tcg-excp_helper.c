@@ -86,6 +86,27 @@ void helper_TW(CPUPPCState *env, target_ulong arg1, target_ulong arg2,
 void helper_TD(CPUPPCState *env, target_ulong arg1, target_ulong arg2,
                uint32_t flags)
 {
+    /*
+     * PowerPC AS (MSR[TA]=1) repurposes TD/TDI with TO = 28, 29, 30 as
+     * 16 MiB segment-boundary / space-address traps (measured on POWER9 in
+     * POWER8 compat mode, 5892/5892 vectors matching):
+     *   TO=28: trap unless both top 16 bits are zero, or same 16 MiB seg & a >= b
+     *   TO=29: trap unless both top 16 bits are zero, or same 16 MiB seg
+     *   TO=30: trap unless same 16 MiB seg & a >= b
+     */
+    if (FIELD_EX64(env->msr, MSR, TAG) && flags >= 28 && flags <= 30) {
+        uint64_t a = arg1, b = arg2;
+        bool lo_both = !(a >> 48) && !(b >> 48);
+        bool same_seg = (a >> 24) == (b >> 24);
+        bool ok = (flags == 28) ? (lo_both || (same_seg && a >= b)) :
+                  (flags == 29) ? (lo_both || same_seg) :
+                                  (same_seg && a >= b);
+        if (!ok) {
+            raise_exception_err_ra(env, POWERPC_EXCP_PROGRAM,
+                                   POWERPC_EXCP_TRAP, GETPC());
+        }
+        return;
+    }
     if (!likely(!(((int64_t)arg1 < (int64_t)arg2 && (flags & 0x10)) ||
                   ((int64_t)arg1 > (int64_t)arg2 && (flags & 0x08)) ||
                   ((int64_t)arg1 == (int64_t)arg2 && (flags & 0x04)) ||
@@ -444,7 +465,8 @@ void helper_attn(CPUPPCState *env)
 
 void helper_scv(CPUPPCState *env, uint32_t lev)
 {
-    if (env->spr[SPR_FSCR] & (1ull << FSCR_SCV)) {
+    if ((env->msr & (1ull << MSR_TAG)) ||
+        (env->spr[SPR_FSCR] & (1ull << FSCR_SCV))) {
         raise_exception_err(env, POWERPC_EXCP_SYSCALL_VECTORED, lev);
     } else {
         raise_exception_err(env, POWERPC_EXCP_FU, FSCR_IC_SCV);

@@ -34,6 +34,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/module.h"
+#include "qemu/log.h"
 #include "hw/scsi/scsi.h"
 #include "migration/vmstate.h"
 #include "scsi/constants.h"
@@ -95,6 +96,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(VSCSIState, VIO_SPAPR_VSCSI_DEVICE)
 struct VSCSIState {
     SpaprVioDevice vdev;
     SCSIBus bus;
+    bool powervm_linux_luns;
     vscsi_req reqs[VSCSI_REQ_LIMIT];
 };
 
@@ -143,9 +145,23 @@ static void vscsi_put_req(vscsi_req *req)
     req->active = 0;
 }
 
-static SCSIDevice *vscsi_device_find(SCSIBus *bus, uint64_t srp_lun, int *lun)
+static SCSIDevice *vscsi_device_find(VSCSIState *s, uint64_t srp_lun, int *lun)
 {
+    SCSIBus *bus = &s->bus;
     int channel = 0, id = 0;
+
+    /* The private PowerVM endpoint advertises a Linux SRP target. Its mapped
+     * LUN is the two-byte Linux target-core LUN, not the PAPR bus-address
+     * encoding used by the generic spapr-vscsi endpoint. */
+    if (s->powervm_linux_luns) {
+        if (srp_lun & UINT64_C(0x0000ffffffffffff)) {
+            *lun = -1;
+            return NULL;
+        }
+        id = (srp_lun >> 56) & 0xff;
+        *lun = (srp_lun >> 48) & 0xff;
+        return scsi_device_find(bus, 0, id, *lun);
+    }
 
 retry:
     switch (srp_lun >> 62) {
@@ -421,6 +437,19 @@ static int vscsi_srp_indirect_data(VSCSIState *s, vscsi_req *req,
             trace_spapr_vscsi_srp_indirect_data_rw(req->writing, rc);
             break;
         }
+        if (qemu_loglevel_mask(LOG_POWERVM) && !req->writing &&
+            req_iu(req)->srp.cmd.cdb[0] == READ_10 && llen && llen <= 4096) {
+            g_autofree uint8_t *verify = g_malloc(llen);
+            int vr = spapr_vio_dma_read(&s->vdev, md.va, verify, llen);
+            if (!vr) {
+                g_autofree char *digest = g_compute_checksum_for_data(
+                    G_CHECKSUM_SHA256, verify, llen);
+                qemu_log("POWERVM vSCSI DMA readback iova=%" PRIx64
+                         " len=%u sha256=%s\n", md.va, llen, digest);
+            } else {
+                qemu_log("POWERVM vSCSI DMA readback unavailable rc=%d\n", vr);
+            }
+        }
         trace_spapr_vscsi_srp_indirect_data_buf(buf[0], buf[1], buf[2], buf[3]);
 
         len -= llen;
@@ -536,6 +565,13 @@ static void vscsi_transfer_data(SCSIRequest *sreq, uint32_t len)
     if (len) {
         buf = scsi_req_get_buf(sreq);
         rc = vscsi_srp_transfer_data(s, req, req->writing, buf, len);
+        if (qemu_loglevel_mask(LOG_POWERVM) && !req->writing &&
+            req_iu(req)->srp.cmd.cdb[0] == READ_10 && len <= 4096) {
+            g_autofree char *digest = g_compute_checksum_for_data(
+                G_CHECKSUM_SHA256, buf, len);
+            qemu_log("POWERVM vSCSI read10 lba=%" PRIu32 " len=%u dma=%d sha256=%s\n",
+                     ldl_be_p(req_iu(req)->srp.cmd.cdb + 2), len, rc, digest);
+        }
     }
     if (rc < 0) {
         fprintf(stderr, "VSCSI: RDMA error rc=%d!\n", rc);
@@ -574,6 +610,8 @@ static void vscsi_command_complete(SCSIRequest *sreq, size_t resid)
     }
 
     trace_spapr_vscsi_command_complete_status(sreq->status);
+    qemu_log_mask(LOG_POWERVM, "POWERVM vSCSI complete cdb=%02x status=%02x resid=%zu\n",
+                  req_iu(req)->srp.cmd.cdb[0], sreq->status, resid);
     if (sreq->status == 0) {
         /* We handle overflows, not underflows for normal commands,
          * but hopefully nobody cares
@@ -756,6 +794,13 @@ static void vscsi_report_luns(VSCSIState *s, vscsi_req *req)
         DeviceState *qdev = kid->child;
         SCSIDevice *dev = SCSI_DEVICE(qdev);
 
+        if (s->powervm_linux_luns) {
+            /* Linux int_to_scsilun(mapped_lun): target<<8 | lun. */
+            resp_data[i] = dev->id;
+            resp_data[i + 1] = dev->lun;
+            i += 8;
+            continue;
+        }
         if (dev->id == 0 && dev->channel == 0) {
             resp_data[i] = 0;         /* Use simple LUN for 0 (SAM5 4.7.7.1) */
         } else {
@@ -788,10 +833,10 @@ static int vscsi_queue_cmd(VSCSIState *s, vscsi_req *req)
     if ((srp->cmd.lun == 0 || be64_to_cpu(srp->cmd.lun) == SRP_REPORT_LUNS_WLUN)
       && srp->cmd.cdb[0] == REPORT_LUNS) {
         vscsi_report_luns(s, req);
-        return 0;
+        return 1;
     }
 
-    sdev = vscsi_device_find(&s->bus, be64_to_cpu(srp->cmd.lun), &lun);
+    sdev = vscsi_device_find(s, be64_to_cpu(srp->cmd.lun), &lun);
     if (!sdev) {
         trace_spapr_vscsi_queue_cmd_no_drive(be64_to_cpu(srp->cmd.lun));
         if (srp->cmd.cdb[0] == INQUIRY) {
@@ -840,7 +885,7 @@ static int vscsi_process_tsk_mgmt(VSCSIState *s, vscsi_req *req)
     uint8_t sol_not = iu->srp.cmd.sol_not;
 
     trace_spapr_vscsi_process_tsk_mgmt(iu->srp.tsk_mgmt.tsk_mgmt_func);
-    d = vscsi_device_find(&s->bus,
+    d = vscsi_device_find(s,
                           be64_to_cpu(req_iu(req)->srp.tsk_mgmt.lun), &lun);
     if (!d) {
         resp = SRP_TSK_MGMT_FIELDS_INVALID;
@@ -1116,6 +1161,17 @@ static void vscsi_got_payload(VSCSIState *s, vscsi_crq *crq)
     }
     memcpy(&req->crq, crq, sizeof(vscsi_crq));
 
+    if (qemu_loglevel_mask(LOG_POWERVM)) {
+        union srp_iu *iu = &req_iu(req)->srp;
+        qemu_log("POWERVM vSCSI IU format=%02x opcode=%02x lun=%016" PRIx64
+                 " cdb=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+                 " bufs=%02x in=%u out=%u\n",
+                 crq->s.format, iu->cmd.opcode, be64_to_cpu(iu->cmd.lun),
+                 iu->cmd.cdb[0], iu->cmd.cdb[1], iu->cmd.cdb[2], iu->cmd.cdb[3],
+                 iu->cmd.cdb[4], iu->cmd.cdb[5], iu->cmd.cdb[6], iu->cmd.cdb[7],
+                 iu->cmd.cdb[8], iu->cmd.cdb[9], iu->cmd.buf_fmt,
+                 iu->cmd.data_in_desc_cnt, iu->cmd.data_out_desc_cnt);
+    }
     if (crq->s.format == VIOSRP_MAD_FORMAT) {
         done = vscsi_handle_mad_req(s, req);
     } else {
@@ -1148,7 +1204,7 @@ static int vscsi_do_crq(struct SpaprVioDevice *dev, uint8_t *crq_data)
             memset(crq.raw, 0, 16);
             crq.s.valid = 0xc0;
             crq.s.format = 0x02;
-            spapr_vio_send_crq(dev, crq.raw);
+            return spapr_vio_send_crq(dev, crq.raw);
         }
 
         /* Note that in hotplug cases, we might get a 0x02
@@ -1231,6 +1287,30 @@ void spapr_vscsi_create(SpaprVioBus *bus)
 
     qdev_realize_and_unref(dev, &bus->bus, &error_fatal);
     scsi_bus_legacy_handle_cmdline(&VIO_SPAPR_VSCSI_DEVICE(dev)->bus);
+}
+
+/* Dedicated controller for the media profile. The LP5 load-source unit is
+ * target 1/LUN 0 (SRP logical-unit addressing 0x8100000000000000).
+ * Device creation is independent of the private guest discovery/CRQ ABI. */
+SpaprVioDevice *spapr_vscsi_create_load_source(SpaprVioBus *bus,
+                                               BlockBackend *blk, uint64_t wwn)
+{
+    DeviceState *ctl = qdev_new(TYPE_VIO_SPAPR_VSCSI_DEVICE);
+    DeviceState *disk = qdev_new("scsi-hd");
+
+    VIO_SPAPR_VSCSI_DEVICE(ctl)->powervm_linux_luns = true;
+    qdev_realize_and_unref(ctl, &bus->bus, &error_fatal);
+    qdev_prop_set_uint32(disk, "channel", 0);
+    qdev_prop_set_uint32(disk, "scsi-id", POWERVM_LOAD_SOURCE_TARGET);
+    qdev_prop_set_uint32(disk, "lun", POWERVM_LOAD_SOURCE_LUN);
+    if (wwn) {
+        qdev_prop_set_uint64(disk, "wwn", wwn);
+    }
+    object_property_set_uint(OBJECT(disk), "logical_block_size", 512, &error_fatal);
+    qdev_prop_set_drive_err(disk, "drive", blk, &error_fatal);
+    qdev_realize_and_unref(disk, BUS(&VIO_SPAPR_VSCSI_DEVICE(ctl)->bus),
+                           &error_fatal);
+    return VIO_SPAPR_DEVICE(ctl);
 }
 
 static int spapr_vscsi_devnode(SpaprVioDevice *dev, void *fdt, int node_off)

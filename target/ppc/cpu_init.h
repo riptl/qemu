@@ -30,6 +30,7 @@
 
 #define PPC_MSR_MASK_POWER_COMMON           \
     ((1ull << MSR_SF) |                     \
+     (1ull << MSR_TAG) |  /* PowerVM Tags Active (PowerPC-AS) */ \
      (1ull << MSR_HV) |                     \
      (1ull << MSR_VR) |                     \
      (1ull << MSR_VSX) |                    \

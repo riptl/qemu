@@ -140,6 +140,8 @@ void vty_putchars(SpaprVioDevice *sdev, uint8_t *buf, int len);
 void spapr_vty_create(SpaprVioBus *bus, Chardev *chardev);
 void spapr_vlan_create(SpaprVioBus *bus, NICInfo *nd);
 void spapr_vscsi_create(SpaprVioBus *bus);
+SpaprVioDevice *spapr_vscsi_create_load_source(SpaprVioBus *bus,
+                                               BlockBackend *blk, uint64_t wwn);
 
 SpaprVioDevice *spapr_vty_get_default(SpaprVioBus *bus);
 

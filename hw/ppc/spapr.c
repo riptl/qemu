@@ -36,6 +36,8 @@
 #include "qapi/qapi-events-qdev.h"
 #include "qapi/visitor.h"
 #include "system/system.h"
+#include "system/block-backend-global-state.h"
+#include "qobject/qdict.h"
 #include "system/hostmem.h"
 #include "system/numa.h"
 #include "system/tcg.h"
@@ -87,6 +89,7 @@
 #include "hw/intc/intc.h"
 
 #include "hw/ppc/spapr_cpu_core.h"
+#include "system/ram-quad-tags.h"
 #include "hw/mem/memory-device.h"
 #include "hw/ppc/spapr_tpm_proxy.h"
 #include "hw/ppc/spapr_nvdimm.h"
@@ -1583,6 +1586,21 @@ static void spapr_hpte_set_r(PPCVirtualHypervisor *vhyp, hwaddr ptex,
     stb_p(spapr->htab + offset, ((pte1 >> 8) & 0xff) | 0x01);
 }
 
+static void spapr_hpte_set_ts(PPCVirtualHypervisor *vhyp, hwaddr ptex,
+                              uint64_t pte1)
+{
+    hwaddr offset = ptex * HASH_PTE_SIZE_64 + HPTE64_DW1_TS;
+    SpaprMachineState *spapr = SPAPR_MACHINE(vhyp);
+
+    if (!spapr->htab) {
+        error_report("spapr_hpte_set_ts called with no hash table !");
+        return;
+    }
+
+    /* Set HPTE DW1 bit 1 (0x40 in MSB byte) when a tagged quadword is stored */
+    stb_p(spapr->htab + offset, ((pte1 >> 56) & 0xff) | 0x40);
+}
+
 int spapr_hpt_shift_for_ramsize(uint64_t ramsize)
 {
     int shift;
@@ -1668,6 +1686,14 @@ void spapr_setup_hpt(SpaprMachineState *spapr)
         current_ram_size = MACHINE(spapr)->ram_size + get_plugged_memory_size();
         hpt_shift = spapr_hpt_shift_for_ramsize(current_ram_size);
     }
+    if (spapr->powervm_load_source) {
+        if (!tcg_enabled() || MACHINE(spapr)->ram_size != 4 * GiB ||
+            MACHINE(spapr)->smp.max_cpus != 1) {
+            error_report("powervm-load-source requires single-CPU 4 GiB TCG");
+            exit(1);
+        }
+        hpt_shift = 26;
+    }
     spapr_reallocate_hpt(spapr, hpt_shift, &error_fatal);
 
     if (kvm_enabled()) {
@@ -1699,6 +1725,81 @@ void spapr_check_mmu_mode(bool guest_radix)
     }
 }
 
+static int powervm_vserial_can_read_slot(SpaprMachineState *s, unsigned idx)
+{
+    uint16_t used = (s->powervm_vserial[idx].rx_head - s->powervm_vserial[idx].rx_tail) & 4095;
+    return 4095 - used;
+}
+
+static void powervm_vserial_receive_slot(SpaprMachineState *s, unsigned idx,
+                                         const uint8_t *buf, int size)
+{
+    for (int i = 0; i < size; i++) {
+        uint16_t next = (s->powervm_vserial[idx].rx_head + 1) & 4095;
+        if (next == s->powervm_vserial[idx].rx_tail) {
+            break;
+        }
+        s->powervm_vserial[idx].rx_buf[s->powervm_vserial[idx].rx_head] = buf[i];
+        s->powervm_vserial[idx].rx_head = next;
+    }
+    if (size > 0 && s->ics && s->powervm_vserial[idx].irq_configured &&
+        s->powervm_vserial[idx].irq_unmasked) {
+        unsigned src = (SPAPR_IRQ_POWERVM_VSERIAL0 + idx) - s->ics->offset;
+        ics_set_irq(s->ics, src, 1);
+        ics_set_irq(s->ics, src, 0);
+    }
+}
+
+static int powervm_vserial0_can_read(void *opaque)
+{
+    return powervm_vserial_can_read_slot(opaque, 0);
+}
+
+static void powervm_vserial0_receive(void *opaque, const uint8_t *buf, int size)
+{
+    powervm_vserial_receive_slot(opaque, 0, buf, size);
+}
+
+static int powervm_vserial1_can_read(void *opaque)
+{
+    return powervm_vserial_can_read_slot(opaque, 1);
+}
+
+static void powervm_vserial1_receive(void *opaque, const uint8_t *buf, int size)
+{
+    powervm_vserial_receive_slot(opaque, 1, buf, size);
+}
+
+static void powervm_release_event_stacks(SpaprMachineState *s)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(s->powervm_event_stack); ++i) {
+        if (s->powervm_event_stack[i].backing) {
+            memory_region_unref(s->powervm_event_stack[i].backing);
+        }
+    }
+    memset(s->powervm_event_stack, 0, sizeof(s->powervm_event_stack));
+    memset(&s->powervm_mf, 0, sizeof(s->powervm_mf));
+    for (unsigned i = 0; i < POWERVM_VSERIAL_COUNT; ++i) {
+        s->powervm_vserial[i].registered = false;
+        s->powervm_vserial[i].irq_configured = false;
+        s->powervm_vserial[i].irq_unmasked = false;
+        s->powervm_vserial[i].irq_accepted = false;
+        s->powervm_vserial[i].irq_priority = 0;
+        s->powervm_vserial[i].rx_head = 0;
+        s->powervm_vserial[i].rx_tail = 0;
+    }
+    if (s->powervm_load_source) {
+        /* Open the type-1 MFCE path (open bit 0x80, generation 1). */
+        s->powervm_mf.instance = 0x81;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s->powervm_boot_dtl); ++i) {
+        if (s->powervm_boot_dtl[i].backing) {
+            memory_region_unref(s->powervm_boot_dtl[i].backing);
+        }
+    }
+    memset(s->powervm_boot_dtl, 0, sizeof(s->powervm_boot_dtl));
+}
+
 static void spapr_machine_reset(MachineState *machine, ResetType type)
 {
     SpaprMachineState *spapr = SPAPR_MACHINE(machine);
@@ -1707,6 +1808,8 @@ static void spapr_machine_reset(MachineState *machine, ResetType type)
     void *fdt;
     int rc;
 
+    powervm_release_event_stacks(spapr);
+    memset(&spapr->powervm_binding, 0, sizeof(spapr->powervm_binding));
     if (type != RESET_TYPE_SNAPSHOT_LOAD) {
         /*
          * Record-replay snapshot load must not consume random, this was
@@ -1804,6 +1907,11 @@ static void spapr_machine_reset(MachineState *machine, ResetType type)
 
     /* Set up the entry state */
     first_ppc_cpu->env.gpr[5] = 0;
+    if (spapr->powervm_load_source) {
+        spapr->powervm_media_src_reported = false;
+        spapr->powervm_vscsi_irq_accepted = false;
+        spapr_powervm_media_reset(spapr);
+    }
 
     spapr->fwnmi_system_reset_addr = -1;
     spapr->fwnmi_machine_check_addr = -1;
@@ -2887,6 +2995,11 @@ static void spapr_machine_init(MachineState *machine)
 
     /* Set up Interrupt Controller before we create the VCPUs */
     spapr_irq_init(spapr, &error_fatal);
+    if (spapr->powervm_load_source) {
+        spapr_irq_claim(spapr, SPAPR_IRQ_POWERVM_MF, true, &error_fatal);
+        spapr_irq_claim(spapr, SPAPR_IRQ_POWERVM_VSERIAL0, false, &error_fatal);
+        spapr_irq_claim(spapr, SPAPR_IRQ_POWERVM_VSERIAL1, false, &error_fatal);
+    }
 
     /* Set up containers for ibm,client-architecture-support negotiated options
      */
@@ -2951,6 +3064,12 @@ static void spapr_machine_init(MachineState *machine)
         kvmppc_enable_h_page_init();
     }
 
+    /* Media bindings and numeric quad tags are reset-local state. */
+    if (spapr->powervm_load_source) {
+        error_setg(&spapr->powervm_media_migration_blocker,
+                   "PowerVM media HPT ownership and RAM tags are not migratable");
+        migrate_add_blocker(&spapr->powervm_media_migration_blocker, &error_fatal);
+    }
     /* map RAM */
     memory_region_add_subregion(sysmem, 0, machine->ram);
 
@@ -2997,6 +3116,17 @@ static void spapr_machine_init(MachineState *machine)
     spapr->vio_bus = spapr_vio_bus_init();
 
     for (i = 0; serial_hd(i); i++) {
+        if (spapr->powervm_load_source && i < POWERVM_VSERIAL_COUNT) {
+            if (qemu_chr_fe_init(&spapr->powervm_vserial[i].chr, serial_hd(i),
+                                 &error_fatal)) {
+                qemu_chr_fe_set_handlers(&spapr->powervm_vserial[i].chr,
+                                         i == 0 ? powervm_vserial0_can_read : powervm_vserial1_can_read,
+                                         i == 0 ? powervm_vserial0_receive : powervm_vserial1_receive,
+                                         NULL, NULL, spapr, NULL, true);
+                spapr->powervm_vserial[i].chr_inited = true;
+            }
+            continue;
+        }
         spapr_vty_create(spapr->vio_bus, serial_hd(i));
     }
 
@@ -3027,6 +3157,23 @@ static void spapr_machine_init(MachineState *machine)
 
     pci_init_nic_devices(phb->bus, NULL);
 
+    if (spapr->powervm_load_source) {
+        QDict *opts = qdict_new();
+
+        /* The raw base is always read-only. Snapshot mode explicitly requests
+         * QEMU's temporary qcow2 copy-on-write layer, shared by the loader
+         * and runtime disk and discarded on process exit. Default is RO. */
+        qdict_put_str(opts, "driver", "raw");
+        qdict_put_str(opts, "node-name", "powervm-load-source");
+        qdict_put_bool(opts, "read-only", !spapr->powervm_load_source_snapshot);
+        qdict_put_bool(opts, "auto-read-only", false);
+        spapr->powervm_media_blk = blk_new_open(spapr->powervm_load_source, NULL,
+                                                opts, spapr->powervm_load_source_snapshot ?
+                                                BDRV_O_SNAPSHOT : 0, &error_fatal);
+        spapr->powervm_media_vscsi =
+            spapr_vscsi_create_load_source(spapr->vio_bus, spapr->powervm_media_blk,
+                                           spapr->powervm_load_source_wwn);
+    }
     for (i = 0; i <= drive_get_max_bus(IF_SCSI); i++) {
         spapr_vscsi_create(spapr->vio_bus);
     }
@@ -3411,6 +3558,29 @@ static void spapr_set_host_serial(Object *obj, const char *value, Error **errp)
     spapr->host_serial = g_strdup(value);
 }
 
+static char *spapr_get_powervm_load_source(Object *obj, Error **errp)
+{
+    return g_strdup(SPAPR_MACHINE(obj)->powervm_load_source);
+}
+
+static void spapr_set_powervm_load_source(Object *obj, const char *value, Error **errp)
+{
+    SpaprMachineState *spapr = SPAPR_MACHINE(obj);
+
+    g_free(spapr->powervm_load_source);
+    spapr->powervm_load_source = g_strdup(value);
+}
+
+static bool spapr_get_powervm_load_source_snapshot(Object *obj, Error **errp)
+{
+    return SPAPR_MACHINE(obj)->powervm_load_source_snapshot;
+}
+
+static void spapr_set_powervm_load_source_snapshot(Object *obj, bool value, Error **errp)
+{
+    SPAPR_MACHINE(obj)->powervm_load_source_snapshot = value;
+}
+
 static void spapr_instance_init(Object *obj)
 {
     SpaprMachineState *spapr = SPAPR_MACHINE(obj);
@@ -3471,6 +3641,21 @@ static void spapr_instance_init(Object *obj)
     spapr->kernel_addr = KERNEL_LOAD_ADDR;
 
     object_property_add_bool(obj, "x-vof", spapr_get_vof, spapr_set_vof);
+    object_property_add_str(obj, "powervm-load-source",
+                            spapr_get_powervm_load_source,
+                            spapr_set_powervm_load_source);
+    object_property_set_description(obj, "powervm-load-source",
+        "IPL from a read-only PowerVM IMD1 base disk");
+    object_property_add_uint64_ptr(obj, "powervm-load-source-wwn",
+                                   &spapr->powervm_load_source_wwn,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "powervm-load-source-wwn",
+                                    "Optional configured SCSI disk NAA WWN");
+    object_property_add_bool(obj, "powervm-load-source-snapshot",
+                             spapr_get_powervm_load_source_snapshot,
+                             spapr_set_powervm_load_source_snapshot);
+    object_property_set_description(obj, "powervm-load-source-snapshot",
+        "temporary writable qcow2 overlay, discarded at process exit (default off)");
     object_property_set_description(obj, "x-vof",
                                     "Enable Virtual Open Firmware (experimental)");
 
@@ -3496,6 +3681,12 @@ static void spapr_machine_finalizefn(Object *obj)
     SpaprMachineState *spapr = SPAPR_MACHINE(obj);
 
     g_free(spapr->kvm_type);
+    powervm_release_event_stacks(spapr);
+    migrate_del_blocker(&spapr->powervm_media_migration_blocker);
+    g_free(spapr->powervm_load_source);
+    if (spapr->powervm_media_blk) {
+        blk_unref(spapr->powervm_media_blk);
+    }
 }
 
 void spapr_do_system_reset_on_cpu(CPUState *cs, run_on_cpu_data arg)
@@ -4658,6 +4849,7 @@ static void spapr_machine_class_init(ObjectClass *oc, const void *data)
     vhc->unmap_hptes = spapr_unmap_hptes;
     vhc->hpte_set_c = spapr_hpte_set_c;
     vhc->hpte_set_r = spapr_hpte_set_r;
+    vhc->hpte_set_ts = spapr_hpte_set_ts;
     vhc->get_pate = spapr_get_pate;
     vhc->encode_hpt_for_kvm_pr = spapr_encode_hpt_for_kvm_pr;
     vhc->cpu_exec_enter = spapr_cpu_exec_enter;

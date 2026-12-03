@@ -2,6 +2,7 @@
 #define HW_SPAPR_H
 
 #include "qemu/units.h"
+#include "chardev/char-fe.h"
 #include "system/dma.h"
 #include "hw/boards.h"
 #include "hw/ppc/spapr_drc.h"
@@ -26,6 +27,14 @@ typedef struct Vof Vof;
 
 #define HPTE64_V_HPTE_DIRTY     0x0000000000000040ULL
 #define SPAPR_ENTRY_POINT       0x100
+#define POWERVM_LPEVENT_XISR_BASE   0x90000U
+#define POWERVM_LOAD_SOURCE_SLOT    20
+#define POWERVM_LOAD_SOURCE_DRC     (0x30000000U | POWERVM_LOAD_SOURCE_SLOT)
+#define POWERVM_VSERIAL_COUNT       2
+#define POWERVM_VSERIAL_DRC_BASE    0x30000000U
+#define POWERVM_VSERIAL_CONSOLE_DRC (POWERVM_VSERIAL_DRC_BASE | 1U)
+#define POWERVM_LOAD_SOURCE_TARGET  1
+#define POWERVM_LOAD_SOURCE_LUN     0
 
 #define SPAPR_TIMEBASE_FREQ     512000000ULL
 
@@ -261,6 +270,60 @@ struct SpaprMachineState {
 
     /*< public >*/
     char *kvm_type;
+
+    /* PowerVM media IPL state (hw/ppc/spapr_powervm.c) */
+    char *powervm_load_source;
+    bool powervm_load_source_snapshot;
+    uint64_t powervm_load_source_wwn;
+    BlockBackend *powervm_media_blk;
+    struct SpaprVioDevice *powervm_media_vscsi;
+    bool powervm_media_src_reported;
+    bool powervm_vscsi_irq_accepted;
+    Error *powervm_media_migration_blocker;
+    uint64_t powervm_media_active_vps; /* MSB-first, assigned at media dispatch */
+    uint64_t powervm_queue_bank; /* pre-reset ItVA area 23, partition real */
+    uint8_t powervm_media_queue_count;
+    uint64_t powervm_boot_lppa[8]; /* boot thread LpPa associations, 0 = absent */
+    struct {
+        MemoryRegion *backing;
+        uint64_t address, pa;
+        uint16_t records; /* 48-byte dispatch trace records */
+    } powervm_boot_dtl[8];
+    struct {
+        MemoryRegion *backing; /* held until LP reset; non-migratable */
+        uint64_t address, pa;
+        uint16_t capacity, cursor; /* 64-byte slots, size excludes last 256 */
+        bool irq_configured;
+        uint8_t irq_priority;
+    } powervm_event_stack[8];
+    struct {
+        uint8_t instance;
+        bool continued;
+        bool irq_accepted;
+        bool reply_outstanding;
+        uint8_t reply_status;
+        hwaddr reply_pa;
+        uint64_t pending_heads;
+        uint8_t pending_slots[64];
+    } powervm_mf;
+    struct {
+        CharBackend chr;
+        bool chr_inited;
+        bool registered;
+        bool irq_configured;
+        bool irq_unmasked;
+        bool irq_accepted;
+        uint8_t irq_priority;
+        uint8_t rx_buf[4096];
+        uint16_t rx_head;
+        uint16_t rx_tail;
+    } powervm_vserial[2];
+    struct {
+        uint64_t mapped_pages[16];
+        uint32_t min_runtime_chunks;
+        bool runtime_set;
+    } powervm_binding;
+    uint8_t powervm_event_routes[8];
     char *host_model;
     char *host_serial;
 
@@ -1033,6 +1096,8 @@ void spapr_set_all_lpcrs(target_ulong value, target_ulong mask);
 void spapr_init_all_lpcrs(target_ulong value, target_ulong mask);
 hwaddr spapr_get_rtas_addr(void);
 bool spapr_memory_hot_unplug_supported(SpaprMachineState *spapr);
+
+void spapr_powervm_media_reset(SpaprMachineState *spapr);
 
 void spapr_vof_reset(SpaprMachineState *spapr, void *fdt, Error **errp);
 void spapr_vof_quiesce(MachineState *ms);

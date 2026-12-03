@@ -1263,6 +1263,12 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
      * overridden
      */
     new_msr = env->msr & (((target_ulong)1 << MSR_ME) | MSR_HVB);
+    if (cpu->tags_active || cpu->powervm_media_segments) {
+        /* Measured on POWER9 hardware (POWER8 compat): both MSR[TA] (bit 62)
+         * and PowerPC AS User State MSR[56] (0x80) are preserved into the
+         * exception handler MSR as well as saved in SRR1. */
+        new_msr |= env->msr & ((1ull << MSR_TAG) | (1ull << MSR_AS_US));
+    }
 
     /*
      * check for special resume at 0x100 from doze/nap/sleep/winkle on
@@ -1283,12 +1289,19 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
         excp = POWERPC_EXCP_PROGRAM;
     }
 
-    vector = env->excp_vectors[excp];
-    if (vector == (target_ulong)-1ULL) {
-        cpu_abort(env_cpu(env),
-                  "Raised an exception without defined vector %d\n", excp);
+    if ((cpu->tags_active || cpu->powervm_media_segments) &&
+        (env->msr & (1ull << MSR_TAG)) &&
+        excp == POWERPC_EXCP_SYSCALL_VECTORED) {
+        /* PowerPC AS scv vector table lives at 0xffffffffff003000. */
+        vector = 0xffffffffff003000ULL;
+    } else {
+        vector = env->excp_vectors[excp];
+        if (vector == (target_ulong)-1ULL) {
+            cpu_abort(env_cpu(env),
+                      "Raised an exception without defined vector %d\n", excp);
+        }
+        vector |= env->excp_prefix;
     }
-    vector |= env->excp_prefix;
 
     if (is_prefix_insn_excp(cpu, excp)) {
         msr |= PPC_BIT(34);
@@ -1413,6 +1426,12 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
         env->nip += 4;
         new_msr |= env->msr & ((target_ulong)1 << MSR_EE);
         new_msr |= env->msr & ((target_ulong)1 << MSR_RI);
+        if ((cpu->tags_active || cpu->powervm_media_segments) &&
+            (env->msr & (1ull << MSR_TAG))) {
+            new_msr |= (target_ulong)1 << MSR_TAG;
+            new_msr |= (target_ulong)1 << MSR_IR;
+            new_msr |= (target_ulong)1 << MSR_DR;
+        }
 
         vector += lev * 0x20;
 
@@ -1539,8 +1558,12 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
             cpu_abort(env_cpu(env), "Trying to deliver HV exception (HSRR) %d "
                       "with no HV support\n", excp);
         }
-        /* This can update new_msr and vector if AIL applies */
-        ppc_excp_apply_ail(cpu, excp, msr, &new_msr, &vector);
+        if (!((cpu->tags_active || cpu->powervm_media_segments) &&
+              (env->msr & (1ull << MSR_TAG)) &&
+              excp == POWERPC_EXCP_SYSCALL_VECTORED)) {
+            /* This can update new_msr and vector if AIL applies */
+            ppc_excp_apply_ail(cpu, excp, msr, &new_msr, &vector);
+        }
         powerpc_set_excp_state(cpu, vector, new_msr);
     }
 }

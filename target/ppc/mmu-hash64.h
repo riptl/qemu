@@ -104,6 +104,7 @@ void ppc_hash64_finalize(PowerPCCPU *cpu);
 
 /* PTE offsets */
 #define HPTE64_DW1              (HASH_PTE_SIZE_64 / 2)
+#define HPTE64_DW1_TS           (HPTE64_DW1 + 0)
 #define HPTE64_DW1_R            (HPTE64_DW1 + 6)
 #define HPTE64_DW1_C            (HPTE64_DW1 + 7)
 
@@ -121,6 +122,7 @@ const ppc_hash_pte64_t *ppc_hash64_map_hptes(PowerPCCPU *cpu,
 void ppc_hash64_unmap_hptes(PowerPCCPU *cpu, const ppc_hash_pte64_t *hptes,
                             hwaddr ptex, int n);
 bool ppc_hash64_valid_ptex(PowerPCCPU *cpu, target_ulong ptex);
+void ppc_hash64_set_ts(PowerPCCPU *cpu, vaddr eaddr);
 
 static inline uint64_t ppc_hash64_hpte0(PowerPCCPU *cpu,
                                         const ppc_hash_pte64_t *hptes, int i)

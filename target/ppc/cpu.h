@@ -457,6 +457,7 @@ typedef enum {
 #define MSR_DE   PPC_BIT_NR(54) /* Debug int. enable on embedded PPC   x     */
 #define MSR_FE1  PPC_BIT_NR(55) /* Floating point exception mode 1           */
 #define MSR_AL   PPC_BIT_NR(56) /* AL bit on POWER                           */
+#define MSR_AS_US PPC_BIT_NR(56) /* PowerPC AS User State (bit 0x80)         */
 #define MSR_EP   PPC_BIT_NR(57) /* Exception prefix on 601                   */
 #define MSR_IR   PPC_BIT_NR(58) /* Instruction relocate                      */
 #define MSR_IS   PPC_BIT_NR(58) /* Instruction address space (BookE)         */
@@ -816,6 +817,8 @@ enum {
     HFLAGS_VSX = 23, /* MSR_VSX if cpu has VSX */
     HFLAGS_VR = 25,  /* MSR_VR if cpu has VRE */
 
+    HFLAGS_TAG = 21, /* MSR_TAG (PowerPC AS Tags Active) */
+    HFLAGS_AS_MODEL = 22, /* TB uses the PowerPC AS model, even with TA off */
     HFLAGS_IMMU_IDX = 26, /* 26..28 -- the composite immu_idx */
     HFLAGS_DMMU_IDX = 29, /* 29..31 -- the composite dmmu_idx */
 };
@@ -1471,6 +1474,10 @@ struct ArchCPU {
     int32_t node_id; /* NUMA node this CPU belongs to */
     PPCHash64Options *hash64_opts;
     bool rtas_stopped_state;
+    bool tags_active; /* TCG PowerPC AS model */
+    bool powervm_media_segments; /* privileged bootstrap on PowerVM media machine */
+    GHashTable *powervm_media_pages; /* 4K HPT ownership bindings for media reset */
+    GHashTable *powervm_media_released; /* invalid HPTE residues by slot */
 
     /* Those resources are used only during code translation */
     /* opcode handlers */
@@ -1559,6 +1566,7 @@ struct PPCVirtualHypervisorClass {
                         hwaddr ptex, int n);
     void (*hpte_set_c)(PPCVirtualHypervisor *vhyp, hwaddr ptex, uint64_t pte1);
     void (*hpte_set_r)(PPCVirtualHypervisor *vhyp, hwaddr ptex, uint64_t pte1);
+    void (*hpte_set_ts)(PPCVirtualHypervisor *vhyp, hwaddr ptex, uint64_t pte1);
     bool (*get_pate)(PPCVirtualHypervisor *vhyp, PowerPCCPU *cpu,
                      target_ulong lpid, ppc_v3_pate_t *entry);
     target_ulong (*encode_hpt_for_kvm_pr)(PPCVirtualHypervisor *vhyp);

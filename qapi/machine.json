@@ -1583,6 +1583,21 @@
   'data': { '*id': 'str', 'size': 'size', 'qom-path' : 'str'} }
 
 ##
+# @POWERVM_SRC:
+#
+# The first valid PowerVM Base+09 diagnostic submission since reset, in
+# the POWER8 media IPL profile. This event does not acknowledge a
+# platform termination request or emulate a service processor panel.
+#
+# @partition: ID of the submitting partition.
+#
+# @record-hex: The unmodified 72-byte guest SRC record, in lowercase hex.
+#
+# Since: 10.1 (downstream PowerVM media IPL)
+##
+{ 'event': 'POWERVM_SRC', 'data': { 'partition': 'uint16', 'record-hex': 'str' } }
+
+##
 # @BootConfiguration:
 #
 # Schema for virtual machine boot configuration.

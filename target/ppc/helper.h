@@ -47,10 +47,22 @@ DEF_HELPER_3(lmw, void, env, tl, i32)
 DEF_HELPER_FLAGS_3(stmw, TCG_CALL_NO_WG, void, env, tl, i32)
 DEF_HELPER_4(lsw, void, env, tl, i32, i32)
 DEF_HELPER_5(lswx, void, env, tl, i32, i32, i32)
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+DEF_HELPER_3(powervm_check_numeric_quad, tl, env, tl, i32)
+DEF_HELPER_3(powervm_commit_quad_tag, void, env, tl, tl)
+DEF_HELPER_3(powervm_guard_quad_rmw, void, env, tl, i32)
+#endif
 DEF_HELPER_FLAGS_4(stsw, TCG_CALL_NO_WG, void, env, tl, i32, i32)
 DEF_HELPER_FLAGS_3(dcbz, TCG_CALL_NO_WG, void, env, tl, int)
 #ifdef TARGET_PPC64
 DEF_HELPER_FLAGS_2(dcbzl, TCG_CALL_NO_WG, void, env, tl)
+#ifndef CONFIG_USER_ONLY
+DEF_HELPER_2(as_insn, void, env, i32)
+DEF_HELPER_FLAGS_3(as_txer, TCG_CALL_NO_WG, void, env, tl, i32)
+DEF_HELPER_FLAGS_3(as_store_clear, TCG_CALL_NO_WG, void, env, tl, tl)
+DEF_HELPER_FLAGS_6(as_segchk, TCG_CALL_NO_WG, void, env, tl, tl, tl, tl, i32)
+DEF_HELPER_FLAGS_3(as_carry, TCG_CALL_NO_RWG_SE, tl, tl, tl, i32)
+#endif
 #endif
 DEF_HELPER_FLAGS_2(icbi, TCG_CALL_NO_WG, void, env, tl)
 DEF_HELPER_FLAGS_2(icbiep, TCG_CALL_NO_WG, void, env, tl)

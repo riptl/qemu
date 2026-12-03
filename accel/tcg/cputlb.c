@@ -30,6 +30,7 @@
 #include "exec/cputlb.h"
 #include "exec/tb-flush.h"
 #include "system/ram_addr.h"
+#include "system/ram-quad-tags.h"
 #include "exec/mmu-access-type.h"
 #include "exec/tlb-common.h"
 #include "exec/vaddr.h"
@@ -1083,6 +1084,13 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
          * the page is actually writable.
          */
         if (prot & PAGE_WRITE) {
+            RamQuadTags *tags = section->mr->ram_block->quad_tags;
+            if (!section->readonly && unlikely(tags) &&
+                ram_quad_tags_tracked(tags, xlat)) {
+                /* Also prevents probe_write from returning a direct host
+                 * pointer. Aliases use the same offset within this RAM. */
+                write_flags |= TLB_QUAD_TAG_WRITE;
+            }
             if (section->readonly) {
                 write_flags |= TLB_DISCARD_WRITE;
             } else if (cpu_physical_memory_is_clean(iotlb)) {
@@ -1891,6 +1899,12 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
         goto stop_the_world;
     }
 
+    if (unlikely(tlb_addr & TLB_QUAD_TAG_WRITE)) {
+        /* Do not invalidate on probe: a failed compare need not write. */
+        error_report("quad-tag RAM: unsupported atomic write at VA 0x%" PRIx64,
+                     (uint64_t)addr);
+        exit(EXIT_FAILURE);
+    }
     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
 
     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
@@ -2567,7 +2581,17 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 /*
  * Wrapper for the above.
  */
-static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
+static void ram_quad_store_committed(MMULookupPageData *p, unsigned size)
+{
+    if (unlikely(p->flags & TLB_QUAD_TAG_WRITE)) {
+        ram_addr_t offset;
+        RAMBlock *rb = qemu_ram_block_from_host(p->haddr, false, &offset);
+        assert(rb && rb->quad_tags);
+        ram_quad_tags_written(rb->quad_tags, offset, size);
+    }
+}
+
+static uint64_t do_st_leN_raw(CPUState *cpu, MMULookupPageData *p,
                           uint64_t val_le, int mmu_idx,
                           MemOp mop, uintptr_t ra)
 {
@@ -2621,7 +2645,7 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
 /*
  * Wrapper for the above, for 8 < size < 16.
  */
-static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
+static uint64_t do_st16_leN_raw(CPUState *cpu, MMULookupPageData *p,
                             Int128 val_le, int mmu_idx,
                             MemOp mop, uintptr_t ra)
 {
@@ -2670,6 +2694,22 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
     }
 }
 
+static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p, uint64_t val,
+                          int mmu_idx, MemOp mop, uintptr_t ra)
+{
+    uint64_t rest = do_st_leN_raw(cpu, p, val, mmu_idx, mop, ra);
+    ram_quad_store_committed(p, p->size);
+    return rest;
+}
+
+static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p, Int128 val,
+                            int mmu_idx, MemOp mop, uintptr_t ra)
+{
+    uint64_t rest = do_st16_leN_raw(cpu, p, val, mmu_idx, mop, ra);
+    ram_quad_store_committed(p, p->size);
+    return rest;
+}
+
 static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
                     int mmu_idx, uintptr_t ra)
 {
@@ -2679,6 +2719,7 @@ static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
         /* nothing */
     } else {
         *(uint8_t *)p->haddr = val;
+        ram_quad_store_committed(p, 1);
     }
 }
 
@@ -2698,6 +2739,7 @@ static void do_st_2(CPUState *cpu, MMULookupPageData *p, uint16_t val,
             val = bswap16(val);
         }
         store_atom_2(cpu, ra, p->haddr, memop, val);
+        ram_quad_store_committed(p, 2);
     }
 }
 
@@ -2717,6 +2759,7 @@ static void do_st_4(CPUState *cpu, MMULookupPageData *p, uint32_t val,
             val = bswap32(val);
         }
         store_atom_4(cpu, ra, p->haddr, memop, val);
+        ram_quad_store_committed(p, 4);
     }
 }
 
@@ -2736,6 +2779,7 @@ static void do_st_8(CPUState *cpu, MMULookupPageData *p, uint64_t val,
             val = bswap64(val);
         }
         store_atom_8(cpu, ra, p->haddr, memop, val);
+        ram_quad_store_committed(p, 8);
     }
 }
 
@@ -2841,6 +2885,7 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
                 val = bswap128(val);
             }
             store_atom_16(cpu, ra, l.page[0].haddr, l.memop, val);
+            ram_quad_store_committed(&l.page[0], 16);
         }
         return;
     }
